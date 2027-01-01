@@ -12,6 +12,11 @@ extern crate alloc;
 
 use alloc::vec::{self, Vec};
 
+#[cfg(target_pointer_width = "64")]
+const U32_MAX_LEN: usize = u32::MAX as usize + 1;
+#[cfg(not(target_pointer_width = "64"))]
+const U32_MAX_LEN: usize = usize::MAX;
+
 /// A std::vec::Vec based Map, motivated by the fact that, for some key types,
 /// iterating over a vector can be faster than other methods for small maps.
 ///
@@ -119,10 +124,10 @@ impl<K, V> VecMap<K, V> {
         self.values.shrink_to_fit();
     }
 
-    pub fn get_key_value<'l, Q: PartialEq<K> + ?Sized>(
-        &'l self,
+    pub fn get_key_value<Q: PartialEq<K> + ?Sized>(
+        &self,
         key: &Q,
-    ) -> Option<(&'l K, &'l V)> {
+    ) -> Option<(&K, &V)> {
         self.position(key).map(|p| (&self.keys[p], &self.values[p]))
     }
 
@@ -151,11 +156,8 @@ impl<K, V> VecMap<K, V> {
     }
 
     pub fn remove_entry<Q: PartialEq<K> + ?Sized>(&mut self, key: &Q) -> Option<(K, V)> {
-        if let Some(index) = self.position(key) {
-            Some((self.keys.swap_remove(index), self.values.swap_remove(index)))
-        } else {
-            None
-        }
+        let index = self.position(key)?;
+        Some((self.keys.swap_remove(index), self.values.swap_remove(index)))
     }
 
     pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) {
@@ -183,10 +185,16 @@ impl<K, V> VecMap<K, V> {
     where
         K: Ord,
     {
-        let mut indices: Vec<usize> = (0..self.len()).collect();
-        indices.sort_unstable_by_key(|i| &self.keys[*i]);
-        reorder_vec(&mut self.keys, indices.iter().copied());
-        reorder_vec(&mut self.values, indices.iter().copied());
+        let len = self.len();
+        if len <= u8::MAX as usize + 1 {
+            reorder_pair::<u8>(&mut self.keys, &mut self.values);
+        } else if len <= u16::MAX as usize + 1 {
+            reorder_pair::<u16>(&mut self.keys, &mut self.values);
+        } else if len <= U32_MAX_LEN {
+            reorder_pair::<u32>(&mut self.keys, &mut self.values);
+        } else {
+            reorder_pair::<usize>(&mut self.keys, &mut self.values);
+        }
     }
 
     /// Much faster than `self == other`, but will return false if the order of the data isn't identical.
@@ -252,14 +260,81 @@ impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for VecMap<K, V>
     }
 }
 
-fn reorder_vec<T>(vec: &mut [T], order: impl Iterator<Item = usize>) {
-    use core::mem::MaybeUninit;
-    let mut buffer: Vec<MaybeUninit<T>> = vec.iter().map(|_| MaybeUninit::uninit()).collect();
-    for (from, to) in order.enumerate() {
-        core::mem::swap(&mut vec[to], unsafe { &mut *(buffer[from].as_mut_ptr()) });
+trait SortIndex: Copy {
+    fn to_usize(self) -> usize;
+    fn from_usize(index: usize) -> Self;
+}
+
+impl SortIndex for u8 {
+    fn to_usize(self) -> usize {
+        usize::from(self)
     }
-    for i in 0..vec.len() {
-        core::mem::swap(&mut vec[i], unsafe { &mut *(buffer[i].as_mut_ptr()) });
+
+    fn from_usize(index: usize) -> Self {
+        index as u8
+    }
+}
+
+impl SortIndex for u16 {
+    fn to_usize(self) -> usize {
+        usize::from(self)
+    }
+
+    fn from_usize(index: usize) -> Self {
+        index as u16
+    }
+}
+
+impl SortIndex for u32 {
+    fn to_usize(self) -> usize {
+        self as usize
+    }
+
+    fn from_usize(index: usize) -> Self {
+        index as u32
+    }
+}
+
+impl SortIndex for usize {
+    fn to_usize(self) -> usize {
+        self
+    }
+
+    fn from_usize(index: usize) -> Self {
+        index
+    }
+}
+
+fn reorder_pair<I: SortIndex>(keys: &mut [impl Ord], values: &mut [impl Sized]) {
+    let len = keys.len();
+    let mut order: Vec<I> = (0..len).map(I::from_usize).collect();
+    order.sort_unstable_by_key(|i| &keys[i.to_usize()]);
+    let keys_ptr = keys.as_mut_ptr();
+    let values_ptr = values.as_mut_ptr();
+    for start in 0..order.len() {
+        if order[start].to_usize() == start {
+            continue;
+        }
+
+        // SAFETY: `order` is a permutation, so each cycle reads initialized slots
+        // and restores its temporarily uninitialized start before it ends.
+        unsafe {
+            let key = keys_ptr.add(start).read();
+            let value = values_ptr.add(start).read();
+            let mut current = start;
+            loop {
+                let next = order[current].to_usize();
+                order[current] = I::from_usize(current);
+                if next == start {
+                    keys_ptr.add(current).write(key);
+                    values_ptr.add(current).write(value);
+                    break;
+                }
+                keys_ptr.add(current).write(keys_ptr.add(next).read());
+                values_ptr.add(current).write(values_ptr.add(next).read());
+                current = next;
+            }
+        }
     }
 }
 
@@ -562,46 +637,56 @@ impl_iter! {Keys<'a,K,V>,  &'a K}
 impl_iter! {Values<'a,K,V>,  &'a V}
 
 #[test]
-fn reorder() {
-    let n = 128;
-    let m = 128;
-    let expected: Vec<usize> = (0..n).collect();
-    let mut test = expected.clone();
-    for _ in 0..m {
-        let rands: Vec<usize> = test.iter().map(|_| rand::random()).collect();
-        test.sort_by_key(|x| rands[*x]);
-        let mut indices: Vec<usize> = (0..test.len()).collect();
-        indices.sort_unstable_by_key(|i| test[*i]);
-        reorder_vec(&mut test, indices.into_iter());
-        assert_eq!(test, expected);
-    }
-    for _ in 0..m {
-        let mut map: VecMap<usize, f32> = VecMap::with_capacity(n);
-        for _ in 0..n {
-            map.insert(rand::random(), rand::random());
-        }
-        let clone = map.clone();
+fn sort_keeps_values_with_keys() {
+    let mut map = VecMap::new();
+    map.insert(
+        alloc::string::String::from("c"),
+        alloc::string::String::from("three"),
+    );
+    map.insert(
+        alloc::string::String::from("a"),
+        alloc::string::String::from("one"),
+    );
+    map.insert(
+        alloc::string::String::from("b"),
+        alloc::string::String::from("two"),
+    );
+
+    map.sort();
+
+    assert_eq!(
+        map.iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>(),
+        alloc::vec![("a", "one"), ("b", "two"), ("c", "three")]
+    );
+
+    let mut empty: VecMap<i32, i32> = VecMap::new();
+    empty.sort();
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn sort_handles_compact_index_boundary() {
+    for len in [256, 257, 65_536, 65_537] {
+        let mut map = VecMap {
+            keys: (0..len).rev().collect(),
+            values: (0..len).rev().collect(),
+        };
+
         map.sort();
-        let mut map_iter = map.iter();
-        let first = *map_iter.by_ref().take(1).next().unwrap().0;
-        assert!(map_iter
-            .fold(Some(first), |acc, (k, _v)| {
-                let k = *k;
-                match acc {
-                    Some(v) if v < k => Some(k),
-                    _ => None,
-                }
-            })
-            .is_some());
-        assert_eq!(map, clone);
+
+        let expected: Vec<_> = (0..len).collect();
+        assert_eq!(map.keys, expected);
+        assert_eq!(map.values, expected);
     }
 }
 
 #[test]
 fn unsized_key_queries() {
-    let mut map = VecMap::<String, u8>::new();
-    map.insert("foo".to_owned(), 1);
-    map.insert("bar".to_owned(), 2);
+    let mut map = VecMap::<alloc::string::String, u8>::new();
+    map.insert(alloc::string::String::from("foo"), 1);
+    map.insert(alloc::string::String::from("bar"), 2);
 
     assert_eq!(&map["bar"], &2);
 }
